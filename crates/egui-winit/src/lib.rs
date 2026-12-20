@@ -1574,20 +1574,15 @@ impl State {
         }
 
         // Non-Wayland platforms retain their existing synchronous clipboard behavior.
-        if let Some(contents) = self.clipboard.get() {
-            let contents = contents.replace("\r\n", "\n");
-            if !contents.is_empty() {
-                self.egui_input.events.push(egui::Event::Paste(contents));
-            }
-        } else if let Some(image) = self.clipboard.get_image() {
-            // No usable text on the clipboard (e.g. an image was copied with
-            // mspaint/Snipping Tool, which never puts a text representation
-            // alongside it) — fall back to an image paste rather than doing
-            // nothing, mirroring `Event::Copy`/`OutputCommand::CopyImage`.
-            self.egui_input
-                .events
-                .push(egui::Event::PasteImage(std::sync::Arc::new(image)));
-        }
+        let text = self.clipboard.get();
+        let image = if text.as_deref().is_none_or(str::is_empty) {
+            self.clipboard.get_image()
+        } else {
+            None
+        };
+        self.egui_input
+            .events
+            .extend(regular_paste_events(text, image));
     }
 
     /// Start a non-blocking PRIMARY paste for a middle-click on Wayland.
@@ -3850,6 +3845,31 @@ fn is_paste_command(modifiers: egui::Modifiers, keycode: egui::Key) -> bool {
         || (cfg!(target_os = "windows") && modifiers.shift && keycode == egui::Key::Insert)
 }
 
+/// The events for what a synchronous clipboard read found: the text, else the image, else an
+/// empty paste.
+///
+/// The key press of a paste chord is consumed as the chord (`try_clipboard_shortcut`), so the
+/// paste event it begins is the chord's only reader. When neither quick read finds anything the
+/// clipboard may still offer formats they do not ask for (`text/html`, RTF, files): without an
+/// event the chord would reach nothing at all, silently. The empty event still stands for the
+/// chord, and the application's Paste reads every format itself.
+fn regular_paste_events(text: Option<String>, image: Option<egui::ColorImage>) -> Vec<egui::Event> {
+    if let Some(text) = text
+        .map(|text| text.replace("\r\n", "\n"))
+        .filter(|text| !text.is_empty())
+    {
+        return vec![egui::Event::Paste(text)];
+    }
+    if let Some(image) = image {
+        // No usable text on the clipboard (e.g. an image was copied with
+        // mspaint/Snipping Tool, which never puts a text representation
+        // alongside it) — fall back to an image paste rather than doing
+        // nothing, mirroring `Event::Copy`/`OutputCommand::CopyImage`.
+        return vec![egui::Event::PasteImage(std::sync::Arc::new(image))];
+    }
+    vec![egui::Event::Paste(String::new())]
+}
+
 /// Whether a pointer move needs a repaint: always while a button is held (`bypass_gate`), else as the
 /// context's pointer-move gate answers.
 fn pointer_move_needs_repaint(
@@ -5339,6 +5359,45 @@ pub fn short_window_event_description(event: &winit::event::WindowEvent) -> &'st
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    mod regular_paste_events {
+        use super::*;
+
+        fn image() -> egui::ColorImage {
+            egui::ColorImage::new([1, 1], vec![egui::Color32::WHITE])
+        }
+
+        #[test]
+        fn text_wins_and_normalizes_line_endings() {
+            assert_eq!(
+                regular_paste_events(Some("a\r\nb".into()), None),
+                vec![egui::Event::Paste("a\nb".into())]
+            );
+        }
+
+        #[test]
+        fn an_image_is_pasted_when_the_text_is_unusable() {
+            assert_eq!(
+                regular_paste_events(Some(String::new()), Some(image())),
+                vec![egui::Event::PasteImage(std::sync::Arc::new(image()))]
+            );
+        }
+
+        #[test]
+        fn a_clipboard_the_quick_reads_miss_still_carries_the_chord() {
+            // Only `text/html` or RTF on the clipboard: no text, no image. The event must still
+            // arrive, or the paste chord (whose key press `try_clipboard_shortcut` consumes)
+            // reaches nothing at all, silently.
+            assert_eq!(
+                regular_paste_events(None, None),
+                vec![egui::Event::Paste(String::new())]
+            );
+            assert_eq!(
+                regular_paste_events(Some(String::new()), None),
+                vec![egui::Event::Paste(String::new())]
+            );
+        }
+    }
 
     mod pointer_move_gate {
         use super::*;
