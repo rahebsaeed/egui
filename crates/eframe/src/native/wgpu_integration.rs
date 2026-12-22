@@ -1234,15 +1234,7 @@ impl WgpuWinitRunning<'_> {
         let vsync_secs = if is_visible {
             let clipped_primitives = egui_ctx.tessellate(shapes, pixels_per_point);
 
-            let mut screenshot_commands = vec![];
-            viewport.actions_requested.retain(|cmd| {
-                if let ActionRequested::Screenshot(callback) = cmd {
-                    screenshot_commands.push(callback.clone());
-                    false
-                } else {
-                    true
-                }
-            });
+            let screenshot_commands = take_capture_callbacks(&mut viewport.actions_requested);
             let vsync_secs = painter
                 .paint_and_update_textures(
                     viewport_id,
@@ -1834,6 +1826,38 @@ fn queue_textures(pending: &mut TexturesDelta, delta: TexturesDelta, viewports: 
     pending.append(delta);
 }
 
+/// The capture callbacks of every [`ActionRequested::Screenshot`] in `actions`, taking those
+/// actions out and leaving the rest in place, in order.
+///
+/// Both frame paths hand the callbacks to the paint that follows, so a capture is of the frame
+/// painted after the request.
+fn take_capture_callbacks(actions: &mut Vec<ActionRequested>) -> Vec<egui::ScreenshotCallback> {
+    let mut captures = Vec::new();
+    actions.retain(|action| {
+        if let ActionRequested::Screenshot(callback) = action {
+            captures.push(callback.clone());
+            false
+        } else {
+            true
+        }
+    });
+    captures
+}
+
+/// The [`egui::ViewportCommand::Screenshot`]s out of `commands`, and every other command in its
+/// original order.
+///
+/// An immediate viewport applies its own commands with the frame they were requested for (see
+/// [`render_immediate_viewport`]): a screenshot leaves the batch before the rest is handed to
+/// the command loop, which runs after the paint.
+fn split_screenshot_commands(
+    commands: Vec<egui::ViewportCommand>,
+) -> (Vec<egui::ViewportCommand>, Vec<egui::ViewportCommand>) {
+    commands
+        .into_iter()
+        .partition(|command| matches!(command, egui::ViewportCommand::Screenshot(_)))
+}
+
 fn render_immediate_viewport(
     beginning: Instant,
     shared: &RefCell<SharedState>,
@@ -1954,6 +1978,20 @@ fn render_immediate_viewport(
     };
 
     viewport.info.events.clear(); // they should have been processed
+
+    // A screenshot requested for this window captures the frame about to be drawn. The regular
+    // path applies its viewport commands after the paint and captures them on the next pass;
+    // an immediate viewport only paints when its parent does, so a capture waiting for another
+    // pass may never run. Take the screenshot commands out of this pass's output and apply them
+    // (they only queue the capture); the paint below takes their callbacks.
+    if let Some(output) = viewport_output.get_mut(&ids.this) {
+        let (screenshots, rest) = split_screenshot_commands(core::mem::take(&mut output.commands));
+        output.commands = rest;
+        if !screenshots.is_empty() {
+            viewport.process_commands(&egui_ctx, screenshots);
+        }
+    }
+
     let (Some(egui_winit), Some(window)) = (&mut viewport.egui_winit, &viewport.window) else {
         return;
     };
@@ -1996,8 +2034,15 @@ fn render_immediate_viewport(
         viewport.last_paint.as_ref(),
         &painting,
         viewport.show_after_first_paint,
-    ) {
+    ) || viewport
+        .actions_requested
+        .iter()
+        .any(|action| matches!(action, ActionRequested::Screenshot(_)))
+    {
         let clipped_primitives = egui_ctx.tessellate(painting.shapes.clone(), pixels_per_point);
+        // A screenshot requested for this window captures the frame about to be painted: hand
+        // its callback to this paint rather than waiting for a later pass that may never come.
+        let screenshot_commands = take_capture_callbacks(&mut viewport.actions_requested);
         // A paint that presented nothing leaves the window showing what it showed before.
         let presented = painter.paint_and_update_textures(
             ids.this,
@@ -2005,7 +2050,7 @@ fn render_immediate_viewport(
             [0.0, 0.0, 0.0, 0.0],
             &clipped_primitives,
             pending_delta,
-            vec![],
+            screenshot_commands,
             window,
         );
         viewport.last_paint = presented.map(|_| painting);
@@ -2073,6 +2118,33 @@ fn render_immediate_viewport(
         accesskit_activation,
         PruneViewports::windowed(prune),
     );
+
+    // The rest of this window's actions (cut, copy, paste) were queued by the command loop
+    // above; run them now, the way the regular path does after its paint.
+    if let Some(viewport) = viewports.get_mut(&ids.this)
+        && let Some(egui_winit) = viewport.egui_winit.as_mut()
+        && let Some(window) = viewport.window.as_ref()
+    {
+        for action in viewport.actions_requested.drain(..) {
+            match action {
+                ActionRequested::Screenshot { .. } | ActionRequested::PaintWhileHidden => {
+                    // The capture went to the paint above; painting this frame is all that
+                    // `PaintWhileHidden` asked for.
+                }
+                ActionRequested::Cut => {
+                    egui_winit.request_cut(window);
+                }
+                ActionRequested::Copy => {
+                    egui_winit.request_copy(window);
+                }
+                ActionRequested::Paste => {
+                    // On Wayland this starts the bounded asynchronous paste bridge
+                    // instead of a blocking `clipboard_text()`/image read.
+                    egui_winit.request_paste(window);
+                }
+            }
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -2581,6 +2653,60 @@ mod tests {
             frame(opaque.with_transparent(false), vec![]),
             Some(false),
             "a builder that changes the transparency sets it again"
+        );
+    }
+
+    /// An immediate viewport captures the frame the request rode in on: the screenshot commands
+    /// leave the batch before the command loop runs after the paint, and every other command
+    /// keeps its place in the order.
+    #[test]
+    fn only_the_screenshot_commands_leave_the_batch() {
+        use egui::ViewportCommand as Command;
+        let batch = vec![
+            Command::Title("one".into()),
+            Command::Screenshot(egui::ScreenshotCallback::new(|_| {})),
+            Command::Visible(false),
+            Command::Screenshot(egui::ScreenshotCallback::new(|_| {})),
+            Command::RequestCut,
+        ];
+        let (screenshots, rest) = split_screenshot_commands(batch);
+        assert_eq!(screenshots.len(), 2, "both captures ride this frame");
+        assert!(
+            matches!(
+                rest.as_slice(),
+                [
+                    Command::Title(_),
+                    Command::Visible(false),
+                    Command::RequestCut
+                ]
+            ),
+            "the rest keeps its order for the command loop after the paint, got {rest:?}"
+        );
+    }
+
+    /// The paint is handed only the screenshots: the other actions survive for the drain that
+    /// runs cut, copy and paste after it, in order.
+    #[test]
+    fn only_screenshot_actions_are_taken_for_the_paint() {
+        let mut actions = vec![
+            ActionRequested::PaintWhileHidden,
+            ActionRequested::Screenshot(egui::ScreenshotCallback::new(|_| {})),
+            ActionRequested::Cut,
+            ActionRequested::Screenshot(egui::ScreenshotCallback::new(|_| {})),
+            ActionRequested::Paste,
+        ];
+        let captures = take_capture_callbacks(&mut actions);
+        assert_eq!(captures.len(), 2, "both callbacks go to the paint");
+        assert!(
+            matches!(
+                actions.as_slice(),
+                [
+                    ActionRequested::PaintWhileHidden,
+                    ActionRequested::Cut,
+                    ActionRequested::Paste
+                ]
+            ),
+            "the other actions stay for the drain after the paint, got {actions:?}"
         );
     }
 }
